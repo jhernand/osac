@@ -357,11 +357,25 @@ func (c *Container) stopRun(ctx context.Context) error {
 	return errors.Join(reapErr, c.removeRunContainer(ctx))
 }
 
+// errContainerAbsent and errContainerRemoving are the retryable outcomes of a container removal: the container tool
+// did not remove anything yet, but the outcome is still pending, so removeRunContainer tries again with backoff. They
+// are never returned to callers: an absent container becomes success once the recheck window expires, and a removal
+// that is still in progress becomes an error.
+var (
+	errContainerAbsent   = errors.New("kafka container absent")
+	errContainerRemoving = errors.New("kafka container removal in progress")
+)
+
 func (c *Container) removeRunContainer(ctx context.Context) error {
-	// A daemon can finish an in-flight create after the local launcher has exited. Recheck a missing name briefly.
-	retryUntil := time.Now().Add(2 * time.Second)
-	for {
-		// Force removal also handles containers that never started. Remove their anonymous volumes as run --rm would.
+	// Force removal also handles containers that never started. Remove their anonymous volumes as run --rm would.
+	// A daemon can finish an in-flight create after the local launcher has exited, so a container that is not there
+	// yet is rechecked briefly, and a removal that is in progress is waited for, with exponential backoff in both
+	// cases.
+	removeBo := backoff.NewExponentialBackOff()
+	removeBo.InitialInterval = 100 * time.Millisecond
+	removeBo.MaxInterval = 500 * time.Millisecond
+	removeBo.MaxElapsedTime = 2 * time.Second
+	err := backoff.Retry(func() error {
 		var stdout, stderr bytes.Buffer
 		cmd := exec.CommandContext(ctx, c.tool, "rm", "-f", "-v", c.id) // #nosec G204
 		cmd.Stdout = io.MultiWriter(c.outWriter, &stdout)
@@ -371,26 +385,26 @@ func (c *Container) removeRunContainer(ctx context.Context) error {
 		if err == nil && stdout.Len() != 0 {
 			return nil
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
 
 		// Podman and recent Docker print a removed ID or name, and accept a missing name with no output.
 		// Older Docker reports it on stderr. Auto-removal can also be in progress concurrently.
 		diagnostic := stderr.String()
-		missing := err == nil || strings.Contains(diagnostic, "No such container: "+c.id)
-		removing := strings.Contains(diagnostic, "removal of container "+c.id+" is already in progress")
-		if (!missing && !removing) || !time.Now().Before(retryUntil) {
-			if missing {
-				return nil
-			}
-			return fmt.Errorf("failed to remove Kafka container: %w", err)
+		switch {
+		case err == nil || strings.Contains(diagnostic, "No such container: "+c.id):
+			return errContainerAbsent
+		case strings.Contains(diagnostic, "removal of container "+c.id+" is already in progress"):
+			return errContainerRemoving
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(100 * time.Millisecond):
-		}
+		return backoff.Permanent(fmt.Errorf("failed to remove Kafka container: %w", err))
+	}, backoff.WithContext(removeBo, ctx))
+	switch {
+	case err == nil, errors.Is(err, errContainerAbsent):
+		// Removed, or still absent after the whole recheck window: nothing is left behind either way.
+		return nil
+	case errors.Is(err, errContainerRemoving):
+		return fmt.Errorf("failed to remove Kafka container: %w", err)
+	default:
+		return err
 	}
 }
 
